@@ -211,11 +211,15 @@ int main(void)
       }
     }
 
-    /* 串口回显：非阻塞读取，避免拖慢 5ms 渐变 */
-    n = uart_read(rx_buf, (uint16_t)sizeof(rx_buf));
-    if (n > 0U)
+    /* 串口回显：非阻塞收发。上一笔 DMA 发完才取下一帧，
+       避免 rx_buf 在 DMA 发送期间被下一次读取覆盖 */
+    if (uart_tx_busy() == 0U)
     {
-      (void)uart_send(rx_buf, n, UART_MODE_BLOCK);
+      n = uart_read(rx_buf, (uint16_t)sizeof(rx_buf));
+      if (n > 0U)
+      {
+        (void)uart_send(rx_buf, n, UART_MODE_DMA);
+      }
     }
     /* USER CODE END WHILE */
 
