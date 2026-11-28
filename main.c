@@ -23,6 +23,7 @@
 /* USER CODE BEGIN Includes */
 #include "uart.h"
 #include <string.h>
+#include <stdio.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -49,8 +50,6 @@ DMA_HandleTypeDef hdma_usart1_rx;
 DMA_HandleTypeDef hdma_usart1_tx;
 
 /* USER CODE BEGIN PV */
-#define RGB_FADE_STEP_MS   5U
-
 static const uint16_t notes[] = {262, 294, 330, 349, 392, 440, 494, 523};
 #define NOTE_LEN           (sizeof(notes) / sizeof(notes[0]))
 #define NOTE_DURATION_MS   250U
@@ -109,12 +108,15 @@ int main(void)
   /* USER CODE BEGIN 1 */
   uint8_t  rx_buf[128];
   uint16_t n;
-  static const char dma_msg[] = "[DMA] hello from STM32F407\r\n";
+  uint16_t i;
+  char     line[40];
+  uint8_t  line_len = 0U;
+  unsigned int r;
+  unsigned int g;
+  unsigned int b;
+  char     tx[64];
 
   uint32_t now;
-  uint32_t fade_tick;
-  uint32_t fade_level;
-  uint8_t  fade_dir;
   uint32_t note_tick;
   uint32_t note_index;
   /* USER CODE END 1 */
@@ -155,16 +157,12 @@ int main(void)
   HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_3);
   HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_1);
 
-  /* 阻塞日志先发，异步 DMA 放最后 */
-  uart_puts("\r\n===== UART HAL Driver Ready =====\r\n");
-  uart_puts("Baud: 115200, 8N1. Type anything, I'll echo it.\r\n");
-  (void)uart_send((const uint8_t *)dma_msg, (uint16_t)strlen(dma_msg),
-                  UART_MODE_DMA);
+  /* 上电提示：发送 R,G,B 设置颜色 */
+  uart_puts("\r\n===== UART LED Control Ready =====\r\n");
+  uart_puts("Send: R,G,B (0-255), e.g. 255,128,0\r\n");
 
-  fade_level = 0U;
-  fade_dir   = 1U;
-  fade_tick  = HAL_GetTick();
-  RGB_Set(0, 0, 255);
+  line_len = 0U;
+  RGB_Set(0, 0, 0);           /* 上电熄灭 */
 
   Buzzer_SetFreq(notes[0]);
   note_index = 1U;
@@ -177,26 +175,7 @@ int main(void)
   {
     now = HAL_GetTick();
 
-    /* RGB：红蓝渐变，每 5ms 变一级 */
-    if ((now - fade_tick) >= RGB_FADE_STEP_MS)
-    {
-      fade_tick += RGB_FADE_STEP_MS;
-
-      if (fade_dir != 0U)
-      {
-        if (fade_level < 255U) { fade_level++; }
-        else                   { fade_dir = 0U; }
-      }
-      else
-      {
-        if (fade_level > 0U)   { fade_level--; }
-        else                   { fade_dir = 1U; }
-      }
-
-      RGB_Set((uint8_t)fade_level, 0U, (uint8_t)(255U - fade_level));
-    }
-
-    /* 音阶：每 250ms 一个音，8 个播完后静音 */
+    /* 音阶：每 250ms 一个音，8 个播完后静音（保持不变） */
     if ((now - note_tick) >= NOTE_DURATION_MS)
     {
       note_tick += NOTE_DURATION_MS;
@@ -211,14 +190,44 @@ int main(void)
       }
     }
 
-    /* 串口回显：非阻塞收发。上一笔 DMA 发完才取下一帧，
-       避免 rx_buf 在 DMA 发送期间被下一次读取覆盖 */
-    if (uart_tx_busy() == 0U)
+    /* 串口：接收颜色命令 "R,G,B"，设置 LED 并把当前颜色回传 */
+    n = uart_read(rx_buf, (uint16_t)sizeof(rx_buf));
+    for (i = 0U; i < n; i++)
     {
-      n = uart_read(rx_buf, (uint16_t)sizeof(rx_buf));
-      if (n > 0U)
+      char c = (char)rx_buf[i];
+
+      if (c == '\r')
       {
-        (void)uart_send(rx_buf, n, UART_MODE_DMA);
+        continue;
+      }
+      if (c == '\n')
+      {
+        line[line_len] = '\0';
+        if (line_len > 0U)
+        {
+          if ((sscanf(line, "%u,%u,%u", &r, &g, &b) == 3) &&
+              (r <= 255U) && (g <= 255U) && (b <= 255U))
+          {
+            RGB_Set((uint8_t)r, (uint8_t)g, (uint8_t)b);
+            (void)sprintf(tx, "[OK] R=%u G=%u B=%u\r\n", r, g, b);
+          }
+          else
+          {
+            (void)sprintf(tx, "[ERR] format: R,G,B (0-255)\r\n");
+          }
+          (void)uart_send((const uint8_t *)tx, (uint16_t)strlen(tx),
+                          UART_MODE_BLOCK);
+        }
+        line_len = 0U;
+      }
+      else if (line_len < (sizeof(line) - 1U))
+      {
+        line[line_len] = c;
+        line_len++;
+      }
+      else
+      {
+        line_len = 0U;      /* 超长，丢弃整行 */
       }
     }
     /* USER CODE END WHILE */
