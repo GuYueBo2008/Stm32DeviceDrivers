@@ -13,7 +13,6 @@
 
 #include "main.h"
 #include "uart.h"
-#include <string.h>
 
 /* CubeMX 生成的初始化函数声明（生成代码中通常在 main.h / usart.h 里） */
 extern void SystemClock_Config(void);
@@ -25,7 +24,6 @@ int main(void)
 {
     uint8_t rx_buf[128];
     uint16_t n;
-    const char *dma_msg = "[DMA] hello from STM32F407\r\n";
 
     HAL_Init();
     SystemClock_Config();
@@ -44,21 +42,22 @@ int main(void)
     /* 阻塞发送：返回即表示已发完，适合启动日志 */
     uart_puts("\r\n===== UART HAL Driver Ready =====\r\n");
     uart_puts("Baud: 115200, 8N1. Type anything, I'll echo it.\r\n");
-    /* DMA 发送：立即返回，注意 dma_msg 在发完前必须保持有效 */
-    uart_send((const uint8_t *)dma_msg, (uint16_t)strlen(dma_msg),
-              UART_MODE_DMA);
-
     while (1) {
-        /* 从环形缓冲区取一帧（50ms 超时） */
-        n = uart_read_timeout(rx_buf, sizeof(rx_buf), 50);
-        if (n > 0) {
-            /* 回显：阻塞模式，简单可靠 */
-            uart_send(rx_buf, n, UART_MODE_BLOCK);
+        /* 上次发送结束后，才能复用 DMA 正在使用的缓冲区。 */
+        if (!uart_tx_busy()) {
+            n = uart_read(rx_buf, sizeof(rx_buf));
+            if (n > 0 && uart_send(rx_buf, n, UART_MODE_DMA) != 0) {
+                Error_Handler();
+            }
         }
 
-        /* 需要等 DMA 发完再做下一步时可以这样查询：
-         *   while (uart_tx_busy()) { }
-         */
+        /* 此示例只有回显任务，空闲时等待 RX/TX 中断。 */
+        __disable_irq();
+        if (uart_tx_busy() || uart_available() == 0) {
+            __DSB();
+            __WFI();
+        }
+        __enable_irq();
     }
 }
 

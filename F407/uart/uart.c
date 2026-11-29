@@ -19,7 +19,7 @@
 #include <string.h>
 
 /* CubeMX 在 usart.c 中定义的句柄 */
-extern UART_HandleTypeDef huart1;
+extern UART_HandleTypeDef UART_HANDLE;
 
 #if (UART_DMA_BUF_SIZE & (UART_DMA_BUF_SIZE - 1)) != 0
 #error "UART_DMA_BUF_SIZE 必须是 2 的幂"
@@ -66,15 +66,25 @@ uint16_t uart_available(void)
  */
 static void ring_write(const uint8_t *src, uint16_t len)
 {
-    uint16_t i;
+    uint16_t head = s_ring.head;
+    uint16_t free = ring_free();
+    uint16_t first = (uint16_t)(UART_RING_BUF_SIZE - head);
 
-    for (i = 0; i < len; i++) {
-        if (ring_free() == 0) {
-            break;      /* 溢出：丢弃剩余新数据 */
-        }
-        s_ring.buf[s_ring.head] = src[i];
-        s_ring.head = (uint16_t)((s_ring.head + 1) & RING_MASK);
+    if (len > free) {
+        len = free;
     }
+    if (len == 0) {
+        return;
+    }
+    if (first > len) {
+        first = len;
+    }
+    memcpy(&s_ring.buf[head], src, first);
+    if (len > first) {
+        memcpy(s_ring.buf, src + first, len - first);
+    }
+    __DMB();
+    s_ring.head = (uint16_t)((head + len) & RING_MASK);
 }
 
 /* ======================== 初始化 ======================== */
@@ -115,7 +125,8 @@ uint16_t uart_read(uint8_t *buf, uint16_t size)
 {
     uint16_t available;
     uint16_t to_read;
-    uint16_t i;
+    uint16_t tail;
+    uint16_t first;
 
     if (buf == NULL || size == 0) {
         return 0;
@@ -124,10 +135,22 @@ uint16_t uart_read(uint8_t *buf, uint16_t size)
     available = uart_available();
     to_read = (available < size) ? available : size;
 
-    for (i = 0; i < to_read; i++) {
-        buf[i] = s_ring.buf[s_ring.tail];
-        s_ring.tail = (uint16_t)((s_ring.tail + 1) & RING_MASK);
+    if (to_read == 0) {
+        return 0;
     }
+
+    tail = s_ring.tail;
+    first = (uint16_t)(UART_RING_BUF_SIZE - tail);
+    if (first > to_read) {
+        first = to_read;
+    }
+    __DMB();
+    memcpy(buf, &s_ring.buf[tail], first);
+    if (to_read > first) {
+        memcpy(buf + first, s_ring.buf, to_read - first);
+    }
+    __DMB();
+    s_ring.tail = (uint16_t)((tail + to_read) & RING_MASK);
     return to_read;
 }
 
@@ -136,7 +159,7 @@ uint16_t uart_read_timeout(uint8_t *buf, uint16_t size, uint32_t timeout)
     uint32_t start;
     uint16_t got;
 
-    if (timeout == 0) {
+    if (timeout == 0 || buf == NULL || size == 0) {
         return uart_read(buf, size);
     }
 
@@ -146,6 +169,14 @@ uint16_t uart_read_timeout(uint8_t *buf, uint16_t size, uint32_t timeout)
         if (got > 0) {
             return got;
         }
+
+        /* 关中断后再次检查，避免数据在检查与入睡之间到达。 */
+        __disable_irq();
+        if (uart_available() == 0 && (HAL_GetTick() - start) < timeout) {
+            __DSB();
+            __WFI();
+        }
+        __enable_irq();
     }
     return 0;
 }
@@ -234,8 +265,8 @@ int uart_putc(char c)
 /**
  * @brief IDLE / 半满(HT) / 满(TC) 事件统一入口
  *
- * @note  HAL 给出的 Size 参数在循环 DMA 下不可靠（IDLE 后它会以整个缓冲区
- *        长度计算，导致重复搬运），因此这里改用 DMA 计数器自行推算增量。
+ * @note  读取 DMA 当前写入位置，按上次位置计算增量并忽略重复通知。
+ *        USART 与 RX DMA IRQ 必须使用相同的抢占优先级，且须保留 HT/TC。
  */
 void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 {
@@ -286,8 +317,12 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
         return;
     }
 
-    s_tx_busy = 0;
+    /* 接收错误时，独立的 DMA 发送可能仍在读取发送缓冲区。 */
+    if (huart->gState == HAL_UART_STATE_READY) {
+        s_tx_busy = 0;
+    }
 
-    HAL_UART_AbortReceive(huart);
-    (void)rx_start();
+    if (huart->RxState == HAL_UART_STATE_READY) {
+        (void)rx_start();
+    }
 }

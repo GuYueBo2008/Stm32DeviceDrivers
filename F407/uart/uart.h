@@ -14,6 +14,7 @@
  *    USART1_RX -> DMA2 Stream5 / Channel4 / Circular / Byte->Byte / Memory 自增
  *    USART1_TX -> DMA2 Stream7 / Channel4 / Normal   / Byte->Byte / Memory 自增
  *    NVIC 中使能 DMA2 Stream5、DMA2 Stream7 global interrupt
+ *    USART1 与 RX DMA 使用相同抢占优先级，保留 DMA 的 HT/TC 中断。
  *
  *  ==================== 使用顺序 ====================
  *      HAL_Init();
@@ -119,9 +120,11 @@ int uart_putc(char c);
 uint16_t uart_read(uint8_t *buf, uint16_t size);
 
 /**
- * @brief 带超时读取（基于 HAL_GetTick，需要 SysTick 在跑）
+ * @brief 裸机带超时读取，无数据时用 WFI 等待中断
+ * @note  timeout > 0 时从主循环调用，保持全局中断和 HAL 毫秒时基开启。
+ *        主循环还要调度其他任务时，使用 uart_read()。
  * @param timeout 超时毫秒数，0 表示非阻塞
- * @retval 实际读取字节数（0 表示超时）
+ * @retval 实际读取字节数（0 表示暂无数据、超时或参数无效）
  */
 uint16_t uart_read_timeout(uint8_t *buf, uint16_t size, uint32_t timeout);
 

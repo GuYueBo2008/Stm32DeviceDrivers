@@ -111,7 +111,7 @@
    - ☑ **Generate IRQ handler**
    - ☑ **Call HAL handler**
 
-   > `Call HAL handler` 一定不能取消，否则 `HAL_UART_IRQHandler()` / DMA 回调不会被调用，IDLE 空闲中断形同虚设。
+   > 保留 HAL IRQ handler 和 RX DMA 的 HT/TC 中断。USART1 与 RX DMA 使用相同的抢占优先级，避免两个接收回调互相抢占。
 
 ---
 
@@ -144,8 +144,8 @@ Core/Src/stm32f4xx_it.c                          ← USART1_IRQHandler / DMA2_St
 1. 复制 `F407/uart/uart.c` → `Core/Src/`
 2. 复制 `F407/uart/uart.h` → `Core/Inc/`
 3. 若工程用 Keil/IAR，记得把 `uart.c` 手动 `Add Existing Files` 到工程分组里
-4. 确认 `usart.c` 中的句柄名是 **`huart1`**（uart.c 里 `extern UART_HandleTypeDef huart1;`）
-   - 若用 USART2/3，需同步改 uart.h 的 `UART_HANDLE` / `UART_INSTANCE` 宏和 uart.c 的 extern 句柄名
+4. 确认 `usart.c` 中的句柄名是 **`huart1`**（默认的 `UART_HANDLE`）
+   - 若用 USART2/3，需同步改 `UART_HANDLE`、`UART_INSTANCE` 和 CubeMX 外设配置。
 
 ---
 
@@ -156,7 +156,6 @@ CubeMX 生成代码里只需在 `USER CODE` 区段插入，**不要动生成代�
 ```c
 /* USER CODE BEGIN Includes */
 #include "uart.h"
-#include <string.h>
 /* USER CODE END Includes */
 ```
 
@@ -171,7 +170,7 @@ int main(void)
   MX_USART1_UART_Init();
 
   /* USER CODE BEGIN 2 */
-  uint8_t  rx[128];           /* 变量声明放在函数开头，兼容 C89 工具链 */
+  uint8_t rx[128];
   uint16_t n;
 
   if (uart_init() != 0) {     /* 启动 DMA + IDLE 接收 */
@@ -183,10 +182,19 @@ int main(void)
   while (1)
   {
     /* USER CODE BEGIN 3 */
-    n = uart_read_timeout(rx, sizeof(rx), 50);
-    if (n > 0) {
-      uart_send(rx, n, UART_MODE_BLOCK);   /* 回显 */
+    if (!uart_tx_busy()) {
+      n = uart_read(rx, sizeof(rx));
+      if (n > 0 && uart_send(rx, n, UART_MODE_DMA) != 0) {
+        Error_Handler();
+      }
     }
+
+    __disable_irq();
+    if (uart_tx_busy() || uart_available() == 0) {
+      __DSB();
+      __WFI();
+    }
+    __enable_irq();
     /* USER CODE END 3 */
   }
 }
@@ -195,6 +203,8 @@ int main(void)
 > 注意：`uart_init()` 必须在 `MX_USART1_UART_Init()` 之后调用，因为它要使用已配置好的 `huart1` 和 `huart1.hdmarx`。
 
 ---
+
+回显示例在发送完成前保留 `rx` 缓冲区。裸机主循环还要处理按键、屏幕或其他任务时，用 `uart_read()` 立即取数据，并在所有任务都空闲时再睡眠。单独等待串口时可用 `uart_read_timeout()`，它通过 WFI 等待中断，HAL 毫秒时基保持运行。读到的是字节块，业务帧按帧头、长度和校验等协议字段组装。
 
 ## 步骤 9：验证
 
@@ -217,12 +227,12 @@ int main(void)
 | `uart_init()` 返回 -1 | DMA 未配置 / `MX_DMA_Init()` 顺序错 / `huart1.hdmarx` 为空 | 检查 DMA Settings，确认 DMA 初始化在 USART 之前 |
 | 完全收不到数据 | USART1 全局中断没开，或 `Call HAL handler` 没勾 | 步骤 5 重新确认 |
 | 只收到第一帧 | RX DMA 模式配成了 Normal | 改成 **Circular** |
-| 收到的数据有重复片段 | 用了 HAL 回调里的 `Size` 参数 | 本驱动已改用 DMA 计数器自行计算，无需处理 |
+| 收到的数据有重复片段或缺失 | RX DMA 回绕处理错误、DMA 事件处理延迟过长或应用读取过慢 | 保留 HT/TC，确认两路 RX IRQ 抢占优先级相同，检查缓冲区和应用读取频率 |
 | 收到数据但内容错位 | DMA 的 Memory Increment 没勾 / Data Width 不是 Byte | 重配 DMA |
 | 发送卡在该处 | 阻塞模式超时（`-3`），多为时钟/波特率不对或 TX DMA 冲突 | 检查 HSE 是否起振、波特率是否匹配 |
 | 全是乱码 | 时钟树配错（HSE 频率填错）或波特率不一致 | 重算 PLL，确认串口助手同参数 |
 | `HAL_UARTEx_ReceiveToIdle_DMA` 未定义 | HAL 版本过低（< 1.24.0） | 升级 STM32F4 HAL 包，或在 CubeMX 里更新固件包版本 |
-| 编译报 `huart1` 未定义 | 没包含 `usart.h` | 在 uart.h 前 `#include "usart.h"` 或把 uart.c 的 extern 改为引入 usart.h |
+| 编译报 `huart1` 未定义 | 没包含 `usart.h` | 确认 CubeMX 生成并编译了 `usart.c`，检查 `UART_HANDLE` 是否匹配 |
 
 ---
 
