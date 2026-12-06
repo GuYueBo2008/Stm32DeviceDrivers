@@ -14,7 +14,7 @@
  *    USART1_RX -> DMA2 Stream5 / Channel4 / Circular / Byte->Byte / Memory 自增
  *    USART1_TX -> DMA2 Stream7 / Channel4 / Normal   / Byte->Byte / Memory 自增
  *    NVIC 中使能 DMA2 Stream5、DMA2 Stream7 global interrupt
- *    USART1 与 RX DMA 使用相同抢占优先级，保留 DMA 的 HT/TC 中断。
+ *    USART1 与两路 DMA 使用相同抢占优先级，保留 RX DMA 的 HT/TC 中断。
  *
  *  ==================== 使用顺序 ====================
  *      HAL_Init();
@@ -57,11 +57,6 @@ extern "C" {
 #define UART_RING_BUF_SIZE      256
 #endif
 
-/* 阻塞发送的超时时间 (ms) */
-#ifndef UART_TX_TIMEOUT
-#define UART_TX_TIMEOUT         100
-#endif
-
 /* ======================== 数据结构 ======================== */
 
 /**
@@ -73,43 +68,35 @@ typedef struct {
     volatile uint16_t tail;   /* 读指针（主循环侧） */
 } UART_RingBuf_t;
 
-/**
- * @brief 发送模式
- */
-typedef enum {
-    UART_MODE_DMA   = 0,   /**< DMA 发送，异步立即返回（buffer 必须保持有效） */
-    UART_MODE_BLOCK = 1,   /**< 阻塞发送，返回即发完 */
-    UART_MODE_IRQ   = 2    /**< 中断发送，异步立即返回 */
-} UART_SendMode_t;
-
 /* ======================== 对外 API ======================== */
 
 /**
  * @brief 启动 DMA + IDLE 空闲中断接收
  * @note  必须在 MX_DMA_Init() / MX_USART1_UART_Init() 之后调用
- * @retval 0 成功, -1 启动失败（DMA 或串口句柄未就绪）
+ * @retval 0 成功, -1 DMA 配置无效或接收启动失败
  */
 int uart_init(void);
 
 /**
- * @brief 发送数据
- * @param data 数据指针
+ * @brief 启动 DMA 发送，立即返回
+ * @param data DMA 可访问的数据缓冲区（STM32F407 的 CCM RAM 不可用）
  * @param len  长度（字节）
- * @param mode 发送模式
- * @retval 0 成功, -1 参数错误, -2 发送忙, -3 阻塞模式超时, -4 启动失败
+ * @note 驱动直接使用缓冲区。发送成功启动后，保持数据有效且不修改，
+ *       直到 uart_tx_busy() 返回 0。每次只接受一笔发送。
+ * @retval 0 已启动, -1 参数错误, -2 发送忙（可稍后重试）, -4 启动失败
  */
-int uart_send(const uint8_t *data, uint16_t len, UART_SendMode_t mode);
+int uart_send(const uint8_t *data, uint16_t len);
 
 /**
- * @brief 以阻塞方式发送字符串（自动计算长度，不含结尾 '\0'）
+ * @brief 启动 DMA 发送字符串（不含结尾 '\0'，空字符串直接返回 0）
  * @param s 以 '\0' 结尾的字符串
- * @retval 0 成功, -1 参数错误/超长, -3 发送超时
+ * @note 缓冲区要求及返回值同 uart_send()。
  */
 int uart_puts(const char *s);
 
 /**
- * @brief 以阻塞方式发送单个字符
- * @retval 0 成功, -3 发送超时
+ * @brief 将单个字符复制到驱动缓冲区并启动 DMA，立即返回
+ * @retval 0 已启动, -2 发送忙, -4 启动失败
  */
 int uart_putc(char c);
 
@@ -119,22 +106,13 @@ int uart_putc(char c);
  */
 uint16_t uart_read(uint8_t *buf, uint16_t size);
 
-/**
- * @brief 裸机带超时读取，无数据时用 WFI 等待中断
- * @note  timeout > 0 时从主循环调用，保持全局中断和 HAL 毫秒时基开启。
- *        主循环还要调度其他任务时，使用 uart_read()。
- * @param timeout 超时毫秒数，0 表示非阻塞
- * @retval 实际读取字节数（0 表示暂无数据、超时或参数无效）
- */
-uint16_t uart_read_timeout(uint8_t *buf, uint16_t size, uint32_t timeout);
-
 /** @brief 环形缓冲区当前可读字节数 */
 uint16_t uart_available(void);
 
 /** @brief 清空环形缓冲区 */
 void uart_flush_rx(void);
 
-/** @brief DMA/中断发送是否仍在进行 */
+/** @brief DMA 是否仍占用发送缓冲区（完成或中止后返回 0） */
 uint8_t uart_tx_busy(void);
 
 /** @brief 接收链路是否已就绪 */

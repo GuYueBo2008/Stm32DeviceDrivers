@@ -104,14 +104,14 @@
 |------|--------|--------------------|--------------|
 | USART1 global interrupt | ☑ | 2 | 0 |
 | DMA2 stream5 global interrupt | ☑ | 2 | 1 |
-| DMA2 stream7 global interrupt | ☑ | 1 | 0 |
+| DMA2 stream7 global interrupt | ☑ | 2 | 2 |
 
 4. 切到 `Code generation` 标签，确认这三个中断都保持：
 
    - ☑ **Generate IRQ handler**
    - ☑ **Call HAL handler**
 
-   > 保留 HAL IRQ handler 和 RX DMA 的 HT/TC 中断。USART1 与 RX DMA 使用相同的抢占优先级，避免两个接收回调互相抢占。
+   > 保留 HAL IRQ handler 和 RX DMA 的 HT/TC 中断。USART1 与两路 DMA 使用相同的抢占优先级，避免回调在收发状态更新期间互相抢占。TX DMA 为 Normal 模式，DMA 完成后还需要 USART1 中断确认最后一字节已发完。
 
 ---
 
@@ -170,41 +170,38 @@ int main(void)
   MX_USART1_UART_Init();
 
   /* USER CODE BEGIN 2 */
-  uint8_t rx[128];
-  uint16_t n;
+  static uint8_t rx[128];
 
-  if (uart_init() != 0) {     /* 启动 DMA + IDLE 接收 */
+  if (uart_init() != 0 || uart_puts("UART Ready\r\n") != 0) {
     Error_Handler();
   }
-  uart_send((const uint8_t *)"UART Ready\r\n", 12, UART_MODE_BLOCK);
   /* USER CODE END 2 */
 
   while (1)
   {
     /* USER CODE BEGIN 3 */
     if (!uart_tx_busy()) {
-      n = uart_read(rx, sizeof(rx));
-      if (n > 0 && uart_send(rx, n, UART_MODE_DMA) != 0) {
+      uint16_t n = uart_read(rx, sizeof(rx));
+      if (n > 0 && uart_send(rx, n) != 0) {
         Error_Handler();
       }
     }
 
-    __disable_irq();
-    if (uart_tx_busy() || uart_available() == 0) {
-      __DSB();
-      __WFI();
-    }
-    __enable_irq();
+    /* 此处可继续处理其他任务。 */
     /* USER CODE END 3 */
   }
 }
 ```
 
-> 注意：`uart_init()` 必须在 `MX_USART1_UART_Init()` 之后调用，因为它要使用已配置好的 `huart1` 和 `huart1.hdmarx`。
+> 在 `MX_USART1_UART_Init()` 之后调用 `uart_init()`，驱动会检查 `huart1` 的 RX 和 TX DMA 配置并启动循环接收。
 
 ---
 
-回显示例在发送完成前保留 `rx` 缓冲区。裸机主循环还要处理按键、屏幕或其他任务时，用 `uart_read()` 立即取数据，并在所有任务都空闲时再睡眠。单独等待串口时可用 `uart_read_timeout()`，它通过 WFI 等待中断，HAL 毫秒时基保持运行。读到的是字节块，业务帧按帧头、长度和校验等协议字段组装。
+`uart_send(data, len)`、`uart_puts(s)` 和 `uart_putc(c)` 都启动 TX DMA 后立即返回。驱动一次接受一笔发送。返回 `0` 表示已启动，`-2` 表示发送忙，可在后续主循环中重试，`-4` 表示启动失败。`uart_send()` 和 `uart_puts()` 使用原缓冲区，`uart_tx_busy()` 返回 `0` 后才能修改或复用。DMA 缓冲区应放在 DMA 可访问的内存中，例如 SRAM1 或 SRAM2。`uart_putc()` 在驱动内保存待发送字节。
+
+`uart_read()` 只取 RX 环形缓冲区中已有的字节，暂无数据时返回 `0`。有其他任务时，每轮主循环都可以继续处理。持续输入超过应用读取速度时，RX 环形缓冲区满后会丢弃新字节。业务帧按帧头、长度和校验等协议字段组装。
+
+旧代码中的 `uart_send(data, len, UART_MODE_DMA)` 改用 `uart_send(data, len)`。原来通过 `uart_read_timeout()` 等待数据的状态机，可以每轮调用 `uart_read()` 并按业务需要自行维护截止时间。
 
 ## 步骤 9：验证
 
@@ -224,12 +221,12 @@ int main(void)
 
 | 现象 | 原因 | 处理 |
 |------|------|------|
-| `uart_init()` 返回 -1 | DMA 未配置 / `MX_DMA_Init()` 顺序错 / `huart1.hdmarx` 为空 | 检查 DMA Settings，确认 DMA 初始化在 USART 之前 |
+| `uart_init()` 返回 -1 | RX/TX DMA 未正确绑定、模式错误，或 DMA 初始化顺序错误 | 检查 DMA Settings，确认 RX 为 Circular、TX 为 Normal，且 DMA 初始化在 USART 之前 |
 | 完全收不到数据 | USART1 全局中断没开，或 `Call HAL handler` 没勾 | 步骤 5 重新确认 |
 | 只收到第一帧 | RX DMA 模式配成了 Normal | 改成 **Circular** |
 | 收到的数据有重复片段或缺失 | RX DMA 回绕处理错误、DMA 事件处理延迟过长或应用读取过慢 | 保留 HT/TC，确认两路 RX IRQ 抢占优先级相同，检查缓冲区和应用读取频率 |
 | 收到数据但内容错位 | DMA 的 Memory Increment 没勾 / Data Width 不是 Byte | 重配 DMA |
-| 发送卡在该处 | 阻塞模式超时（`-3`），多为时钟/波特率不对或 TX DMA 冲突 | 检查 HSE 是否起振、波特率是否匹配 |
+| `uart_tx_busy()` 持续为 1 | TX DMA 或 USART1 的完成中断未处理 | 检查 DMA2 Stream7、USART1 全局中断和对应 HAL IRQ handler |
 | 全是乱码 | 时钟树配错（HSE 频率填错）或波特率不一致 | 重算 PLL，确认串口助手同参数 |
 | `HAL_UARTEx_ReceiveToIdle_DMA` 未定义 | HAL 版本过低（< 1.24.0） | 升级 STM32F4 HAL 包，或在 CubeMX 里更新固件包版本 |
 | 编译报 `huart1` 未定义 | 没包含 `usart.h` | 确认 CubeMX 生成并编译了 `usart.c`，检查 `UART_HANDLE` 是否匹配 |
@@ -244,6 +241,6 @@ TX 引脚     PA9      RX 引脚 PA10
 DMA RX      DMA2 Stream5 Channel4 Circular  Byte→Byte  Memory++
 DMA TX      DMA2 Stream7 Channel4 Normal    Byte→Byte  Memory++
 NVIC 分组   2 位抢占 / 2 位子优先级
-NVIC 优先级 TX=1:0   USART1=2:0   RX=2:1
+NVIC 优先级 USART1=2:0   RX=2:1   TX=2:2
 缓冲区      DMA 搬运用 64 字节, 环形缓冲区 256 字节（都需 2 的幂）
 ```

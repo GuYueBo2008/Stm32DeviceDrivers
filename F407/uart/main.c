@@ -22,8 +22,7 @@ extern void MX_USART1_UART_Init(void);
 
 int main(void)
 {
-    uint8_t rx_buf[128];
-    uint16_t n;
+    static uint8_t rx_buf[128];
 
     HAL_Init();
     SystemClock_Config();
@@ -33,31 +32,23 @@ int main(void)
     MX_USART1_UART_Init();
 
     /* 启动 DMA + IDLE 空闲中断接收 */
-    if (uart_init() != 0) {
-        /* 启动失败：通常是 CubeMX 里没开 DMA / USART1 全局中断 */
-        while (1) {
-        }
+    if (uart_init() != 0 ||
+        uart_puts("\r\n===== UART DMA Driver Ready =====\r\n"
+                  "Baud: 115200, 8N1. Type anything, I'll echo it.\r\n") != 0) {
+        Error_Handler();
     }
 
-    /* 阻塞发送：返回即表示已发完，适合启动日志 */
-    uart_puts("\r\n===== UART HAL Driver Ready =====\r\n");
-    uart_puts("Baud: 115200, 8N1. Type anything, I'll echo it.\r\n");
     while (1) {
-        /* 上次发送结束后，才能复用 DMA 正在使用的缓冲区。 */
+        /* 发送期间保留回显缓冲区，接收 DMA 继续写入 RX 环形缓冲区。 */
         if (!uart_tx_busy()) {
-            n = uart_read(rx_buf, sizeof(rx_buf));
-            if (n > 0 && uart_send(rx_buf, n, UART_MODE_DMA) != 0) {
+            uint16_t n = uart_read(rx_buf, sizeof(rx_buf));
+
+            if (n > 0 && uart_send(rx_buf, n) != 0) {
                 Error_Handler();
             }
         }
 
-        /* 此示例只有回显任务，空闲时等待 RX/TX 中断。 */
-        __disable_irq();
-        if (uart_tx_busy() || uart_available() == 0) {
-            __DSB();
-            __WFI();
-        }
-        __enable_irq();
+        /* 此处可继续处理按键、显示和其他任务。 */
     }
 }
 

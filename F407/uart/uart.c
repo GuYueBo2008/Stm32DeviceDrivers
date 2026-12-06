@@ -10,9 +10,7 @@
  *                                     uart_read() 从环形缓冲区取数据
  *
  * 发送链路:
- *   UART_MODE_DMA   -> HAL_UART_Transmit_DMA   (异步)
- *   UART_MODE_IRQ   -> HAL_UART_Transmit_IT    (异步)
- *   UART_MODE_BLOCK -> HAL_UART_Transmit       (阻塞)
+ *   uart_send() -> HAL_UART_Transmit_DMA() -> HAL_UART_TxCpltCallback()
  */
 
 #include "uart.h"
@@ -21,12 +19,14 @@
 /* CubeMX 在 usart.c 中定义的句柄 */
 extern UART_HandleTypeDef UART_HANDLE;
 
-#if (UART_DMA_BUF_SIZE & (UART_DMA_BUF_SIZE - 1)) != 0
-#error "UART_DMA_BUF_SIZE 必须是 2 的幂"
+#if UART_DMA_BUF_SIZE < 2 || UART_DMA_BUF_SIZE > 32768 || \
+    (UART_DMA_BUF_SIZE & (UART_DMA_BUF_SIZE - 1)) != 0
+#error "UART_DMA_BUF_SIZE 必须是 2 到 32768 之间的 2 的幂"
 #endif
 
-#if (UART_RING_BUF_SIZE & (UART_RING_BUF_SIZE - 1)) != 0
-#error "UART_RING_BUF_SIZE 必须是 2 的幂"
+#if UART_RING_BUF_SIZE < 2 || UART_RING_BUF_SIZE > 32768 || \
+    (UART_RING_BUF_SIZE & (UART_RING_BUF_SIZE - 1)) != 0
+#error "UART_RING_BUF_SIZE 必须是 2 到 32768 之间的 2 的幂"
 #endif
 
 #define RING_MASK   (UART_RING_BUF_SIZE - 1)
@@ -45,6 +45,7 @@ static volatile uint16_t s_last_pos = 0;
 
 /* 发送忙标志 */
 static volatile uint8_t  s_tx_busy = 0;
+static uint8_t s_tx_byte;
 
 /* 接收链路就绪标志 */
 static volatile uint8_t  s_rx_ready = 0;
@@ -91,9 +92,12 @@ static void ring_write(const uint8_t *src, uint16_t len)
 
 static int rx_start(void)
 {
-    s_last_pos = 0;
     s_rx_ready = 0;
+    if (UART_HANDLE.hdmarx->State != HAL_DMA_STATE_READY) {
+        return -1;
+    }
 
+    s_last_pos = 0;
     if (HAL_UARTEx_ReceiveToIdle_DMA(&UART_HANDLE, s_dma_buf,
                                      UART_DMA_BUF_SIZE) != HAL_OK) {
         return -1;
@@ -105,13 +109,20 @@ static int rx_start(void)
 
 int uart_init(void)
 {
-    s_ring.head = 0;
-    s_ring.tail = 0;
-    memset(s_ring.buf, 0, sizeof(s_ring.buf));
-    memset(s_dma_buf, 0, sizeof(s_dma_buf));
-    s_tx_busy = 0;
+    uint32_t primask;
+    int result;
 
-    return rx_start();
+    if (UART_HANDLE.Instance != UART_INSTANCE ||
+        UART_HANDLE.hdmarx == NULL || UART_HANDLE.hdmarx->Init.Mode != DMA_CIRCULAR ||
+        UART_HANDLE.hdmatx == NULL || UART_HANDLE.hdmatx->Init.Mode != DMA_NORMAL) {
+        return -1;
+    }
+
+    primask = __get_PRIMASK();
+    __disable_irq();
+    result = s_rx_ready ? 0 : rx_start();
+    __set_PRIMASK(primask);
+    return result;
 }
 
 uint8_t uart_rx_ready(void)
@@ -154,33 +165,6 @@ uint16_t uart_read(uint8_t *buf, uint16_t size)
     return to_read;
 }
 
-uint16_t uart_read_timeout(uint8_t *buf, uint16_t size, uint32_t timeout)
-{
-    uint32_t start;
-    uint16_t got;
-
-    if (timeout == 0 || buf == NULL || size == 0) {
-        return uart_read(buf, size);
-    }
-
-    start = HAL_GetTick();
-    while ((HAL_GetTick() - start) < timeout) {
-        got = uart_read(buf, size);
-        if (got > 0) {
-            return got;
-        }
-
-        /* 关中断后再次检查，避免数据在检查与入睡之间到达。 */
-        __disable_irq();
-        if (uart_available() == 0 && (HAL_GetTick() - start) < timeout) {
-            __DSB();
-            __WFI();
-        }
-        __enable_irq();
-    }
-    return 0;
-}
-
 void uart_flush_rx(void)
 {
     s_ring.tail = s_ring.head;
@@ -188,47 +172,40 @@ void uart_flush_rx(void)
 
 /* ======================== 发送 ======================== */
 
-int uart_send(const uint8_t *data, uint16_t len, UART_SendMode_t mode)
+static int tx_start(const uint8_t *data, uint16_t len, uint8_t copy_byte)
 {
-    HAL_StatusTypeDef st;
+    uint32_t primask;
+    int result = -2;
 
+    if (UART_HANDLE.hdmatx == NULL || UART_HANDLE.hdmatx->Init.Mode != DMA_NORMAL) {
+        return -4;
+    }
+
+    /* 同步主循环与 IRQ，直到 HAL 完成 DMA 启动。 */
+    primask = __get_PRIMASK();
+    __disable_irq();
+    if (!s_tx_busy) {
+        HAL_StatusTypeDef status;
+
+        if (copy_byte) {
+            s_tx_byte = *data;
+            data = &s_tx_byte;
+        }
+        __DMB();
+        status = HAL_UART_Transmit_DMA(&UART_HANDLE, (uint8_t *)data, len);
+        s_tx_busy = (status == HAL_OK);
+        result = (status == HAL_OK) ? 0 : (status == HAL_BUSY ? -2 : -4);
+    }
+    __set_PRIMASK(primask);
+    return result;
+}
+
+int uart_send(const uint8_t *data, uint16_t len)
+{
     if (data == NULL || len == 0) {
         return -1;
     }
-
-    switch (mode) {
-    case UART_MODE_BLOCK:
-        st = HAL_UART_Transmit(&UART_HANDLE, (uint8_t *)data, len,
-                               UART_TX_TIMEOUT);
-        return (st == HAL_OK) ? 0 : -3;
-
-    case UART_MODE_DMA:
-        if (s_tx_busy) {
-            return -2;
-        }
-        s_tx_busy = 1;
-        st = HAL_UART_Transmit_DMA(&UART_HANDLE, (uint8_t *)data, len);
-        if (st != HAL_OK) {
-            s_tx_busy = 0;
-            return (st == HAL_BUSY) ? -2 : -4;
-        }
-        return 0;
-
-    case UART_MODE_IRQ:
-        if (s_tx_busy) {
-            return -2;
-        }
-        s_tx_busy = 1;
-        st = HAL_UART_Transmit_IT(&UART_HANDLE, (uint8_t *)data, len);
-        if (st != HAL_OK) {
-            s_tx_busy = 0;
-            return (st == HAL_BUSY) ? -2 : -4;
-        }
-        return 0;
-
-    default:
-        return -1;
-    }
+    return tx_start(data, len, 0);
 }
 
 uint8_t uart_tx_busy(void)
@@ -252,12 +229,12 @@ int uart_puts(const char *s)
         return -1;
     }
 
-    return uart_send((const uint8_t *)s, (uint16_t)len, UART_MODE_BLOCK);
+    return uart_send((const uint8_t *)s, (uint16_t)len);
 }
 
 int uart_putc(char c)
 {
-    return uart_send((const uint8_t *)&c, 1, UART_MODE_BLOCK);
+    return tx_start((const uint8_t *)&c, 1, 1);
 }
 
 /* ======================== HAL 回调 ======================== */
@@ -274,7 +251,7 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 
     (void)Size;
 
-    if (huart->Instance != UART_INSTANCE || huart->hdmarx == NULL) {
+    if (huart != &UART_HANDLE || !s_rx_ready) {
         return;
     }
 
@@ -299,12 +276,26 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 }
 
 /**
- * @brief 发送完成（DMA / 中断模式共用）
+ * @brief DMA 发送完成，释放发送缓冲区
  */
 void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
 {
-    if (huart->Instance == UART_INSTANCE) {
+    if (huart == &UART_HANDLE) {
         s_tx_busy = 0;
+    }
+}
+
+void HAL_UART_AbortTransmitCpltCallback(UART_HandleTypeDef *huart)
+{
+    if (huart == &UART_HANDLE) {
+        s_tx_busy = 0;
+    }
+}
+
+void HAL_UART_AbortReceiveCpltCallback(UART_HandleTypeDef *huart)
+{
+    if (huart == &UART_HANDLE) {
+        (void)rx_start();
     }
 }
 
@@ -313,16 +304,19 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
  */
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
-    if (huart->Instance != UART_INSTANCE) {
+    if (huart != &UART_HANDLE) {
         return;
     }
 
-    /* 接收错误时，独立的 DMA 发送可能仍在读取发送缓冲区。 */
-    if (huart->gState == HAL_UART_STATE_READY) {
-        s_tx_busy = 0;
+    /* HAL 的 DMA 错误路径可能已结束 UART 状态，但 DMA 仍在运行。 */
+    if (s_tx_busy && huart->gState == HAL_UART_STATE_READY &&
+        huart->hdmatx->State != HAL_DMA_STATE_ABORT) {
+        (void)HAL_UART_AbortTransmit_IT(huart);
     }
 
-    if (huart->RxState == HAL_UART_STATE_READY) {
-        (void)rx_start();
+    if (huart->RxState == HAL_UART_STATE_READY && huart->hdmarx != NULL &&
+        huart->hdmarx->State != HAL_DMA_STATE_ABORT) {
+        s_rx_ready = 0;
+        (void)HAL_UART_AbortReceive_IT(huart);
     }
 }
