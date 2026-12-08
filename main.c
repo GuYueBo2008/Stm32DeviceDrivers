@@ -69,8 +69,13 @@
 #define ADC_BUF_LEN           2048U   /* ADC DMA 采样点数 */
 #define ADC_FS_HZ             21341U  /* 采样率 ≈ 10.5MHz / (480+12) */
 #define ADC_VREF_MV           3300U   /* 参考电压 mV */
-#define WAVE_POINTS           100U    /* 屏幕上每次绘制的点数 */
+#define WAVE_POINTS           80U     /* 屏幕上每次绘制的点数（2.4 寸 320x240 用 80 点） */
 #define ANALYSIS_MS           200U    /* 每 200ms 分析/刷新一次 */
+
+/* ---- 2.4 寸串口屏（TJC 320x240，如 TJC3224T124 / T1-24）---- */
+#define SCREEN_CJK_FONT       1U      /* 1=屏字库已含中文(GB2312)，代码直接发中文
+                                         0=中文全部做成屏上静态文本，代码只发 ASCII
+                                         （0 可大幅减小 .tft 体积，避免下载失败） */
 
 /* USER CODE END PD */
 
@@ -84,6 +89,19 @@
 #define ZH_SINE    "\xD5\xFD\xCF\xD2"                                 /* 正弦 */
 #define ZH_SQUARE  "\xB7\xBD\xB2\xA8"                                 /* 方波 */
 #define ZH_TRI     "\xC8\xFD\xBD\xC7"                                 /* 三角 */
+
+/* 2.4 寸屏若没有中文字库，改用 ASCII（中文标签做成屏上静态文本） */
+#if (SCREEN_CJK_FONT != 0U)
+#define TXT_TITLE   ZH_TITLE
+#define TXT_SINE    ZH_SINE
+#define TXT_SQUARE  ZH_SQUARE
+#define TXT_TRI     ZH_TRI
+#else
+#define TXT_TITLE   ""
+#define TXT_SINE    "SINE"
+#define TXT_SQUARE  "SQUARE"
+#define TXT_TRI     "TRI"
+#endif
 
 /* ---------- 当前任务号 ---------- */
 static uint8_t g_task = 1U;                 /* 1/2/3 */
@@ -207,7 +225,7 @@ static void Screen_Init(void)
     Screen_Send("page 0");
     Screen_Send("cle s0,0");         /* 清空曲线通道 0 */
 
-    Screen_Text(0U, ZH_TITLE);       /* 标题：无创新不南邮 */
+    Screen_Text(0U, TXT_TITLE);      /* 标题：无创新不南邮（SCREEN_CJK_FONT=0 时留空） */
     Screen_Text(1U, "70");           /* 倒计时 */
     Screen_Text(2U, "CY:1.0");       /* 彩灯时间 */
     Screen_Text(3U, "YP:1 2 3 4 5 6 7");
@@ -832,9 +850,9 @@ static void Task3_ShowResult(void)
 
     switch (g_sig.type)
     {
-    case SIG_SQUARE: type_str = ZH_SQUARE; break;
-    case SIG_TRI:    type_str = ZH_TRI;    break;
-    default:         type_str = ZH_SINE;   break;
+    case SIG_SQUARE: type_str = TXT_SQUARE; break;
+    case SIG_TRI:    type_str = TXT_TRI;    break;
+    default:         type_str = TXT_SINE;   break;
     }
 
     (void)snprintf(txt, sizeof(txt), "%s", type_str);
