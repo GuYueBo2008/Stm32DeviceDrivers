@@ -132,7 +132,7 @@ HAL_StatusTypeDef tjc_hmi_send_command(tjc_hmi_t *dev, const char *command);
 HAL_StatusTypeDef tjc_hmi_sendf(tjc_hmi_t *dev, const char *format, ...);
 
 /**
- * @brief 设置文本控件属性，侂如 attribute="t0.txt"。
+ * @brief 设置文本控件属性，例如 attribute="t0.txt"。
  * @note  text 暂不支持双引号、反斜杠和控制字符；普通 ASCII 文本可直接使用。
  */
 HAL_StatusTypeDef tjc_hmi_set_text(tjc_hmi_t *dev,
